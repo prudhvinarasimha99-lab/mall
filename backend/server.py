@@ -1,58 +1,766 @@
-from fastapi import FastAPI, APIRouter
+from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, Cookie, Header
+from fastapi.responses import JSONResponse
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 import os
 import logging
+import random
+import uuid
+import httpx
 from pathlib import Path
 from pydantic import BaseModel, Field
-from typing import List
-import uuid
-from datetime import datetime
+from typing import List, Optional, Dict, Any
+from datetime import datetime, timezone, timedelta
 
+from emergentintegrations.llm.chat import LlmChat, UserMessage
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
-# MongoDB connection
-mongo_url = os.environ['MONGO_URL']
-client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
+MONGO_URL = os.environ['MONGO_URL']
+DB_NAME = os.environ['DB_NAME']
+EMERGENT_LLM_KEY = os.environ.get('EMERGENT_LLM_KEY')
 
-# Create the main app without a prefix
-app = FastAPI()
+client = AsyncIOMotorClient(MONGO_URL)
+db = client[DB_NAME]
 
-# Create a router with the /api prefix
+app = FastAPI(title="Restaurant Management Dashboard API")
 api_router = APIRouter(prefix="/api")
 
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
 
-# Define Models
-class StatusCheck(BaseModel):
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
+# =================== MODELS ===================
+class User(BaseModel):
+    user_id: str
+    email: str
+    name: str
+    picture: Optional[str] = None
+    created_at: datetime
 
-class StatusCheckCreate(BaseModel):
-    client_name: str
+class SessionExchangeRequest(BaseModel):
+    session_id: str
 
-# Add your routes to the router instead of directly to app
+class Branch(BaseModel):
+    branch_id: str
+    user_id: str
+    name: str
+    location: str
+
+class InventoryItem(BaseModel):
+    item_id: str
+    user_id: str
+    branch_id: str
+    name: str
+    unit: str
+    stock: float
+    min_stock: float
+    cost_per_unit: float
+    updated_at: datetime
+
+class Expense(BaseModel):
+    expense_id: str
+    user_id: str
+    branch_id: str
+    category: str
+    amount: float
+    note: str
+    date: str
+
+class MenuItem(BaseModel):
+    item_id: str
+    user_id: str
+    branch_id: str
+    name: str
+    category: str
+    cost: float
+    price: float
+    units_sold: int
+    waste_units: int
+
+class AddExpenseRequest(BaseModel):
+    category: str
+    amount: float
+    note: str = ""
+    branch_id: Optional[str] = None
+
+class AddInventoryRequest(BaseModel):
+    name: str
+    unit: str
+    stock: float
+    min_stock: float
+    cost_per_unit: float
+    branch_id: Optional[str] = None
+
+class UpdateStockRequest(BaseModel):
+    delta: float
+
+# =================== AUTH HELPERS ===================
+async def get_current_user(
+    request: Request,
+    session_token: Optional[str] = Cookie(default=None),
+    authorization: Optional[str] = Header(default=None),
+) -> User:
+    token = session_token
+    if not token and authorization and authorization.lower().startswith("bearer "):
+        token = authorization.split(" ", 1)[1].strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+
+    session_doc = await db.user_sessions.find_one({"session_token": token}, {"_id": 0})
+    if not session_doc:
+        raise HTTPException(status_code=401, detail="Invalid session")
+
+    expires_at = session_doc["expires_at"]
+    if isinstance(expires_at, str):
+        expires_at = datetime.fromisoformat(expires_at)
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if expires_at < datetime.now(timezone.utc):
+        raise HTTPException(status_code=401, detail="Session expired")
+
+    user_doc = await db.users.find_one({"user_id": session_doc["user_id"]}, {"_id": 0})
+    if not user_doc:
+        raise HTTPException(status_code=401, detail="User not found")
+    return User(**user_doc)
+
+
+# =================== DEMO DATA SEEDER ===================
+DEMO_CATEGORIES = ["Rent", "Electricity", "Gas", "Salaries", "Vendors", "Misc"]
+DEMO_MENU = [
+    ("Butter Chicken", "Main", 180, 420),
+    ("Paneer Tikka", "Starter", 90, 260),
+    ("Veg Biryani", "Main", 120, 320),
+    ("Masala Dosa", "Breakfast", 45, 140),
+    ("Margherita Pizza", "Main", 130, 380),
+    ("Caesar Salad", "Starter", 80, 240),
+    ("Chocolate Lava Cake", "Dessert", 60, 220),
+    ("Cold Coffee", "Beverage", 35, 160),
+    ("Gulab Jamun", "Dessert", 25, 90),
+    ("Chicken Fried Rice", "Main", 110, 290),
+]
+DEMO_INVENTORY = [
+    ("Chicken", "kg", 12.5, 5, 240),
+    ("Paneer", "kg", 4.2, 3, 320),
+    ("Basmati Rice", "kg", 28.0, 10, 90),
+    ("Tomato", "kg", 15.0, 8, 40),
+    ("Onion", "kg", 22.0, 10, 35),
+    ("Refined Oil", "L", 9.5, 15, 140),
+    ("Flour", "kg", 18.0, 10, 45),
+    ("Mozzarella", "kg", 2.1, 4, 520),
+    ("Milk", "L", 16.0, 10, 60),
+    ("Sugar", "kg", 11.0, 5, 48),
+]
+
+
+async def seed_user_data(user_id: str):
+    """Seed demo branches, inventory, expenses, menu, sales for a new user."""
+    # Branches
+    branches = [
+        {"branch_id": f"br_{uuid.uuid4().hex[:8]}", "user_id": user_id, "name": "Downtown Flagship", "location": "Mumbai"},
+        {"branch_id": f"br_{uuid.uuid4().hex[:8]}", "user_id": user_id, "name": "Bandra Branch", "location": "Mumbai"},
+        {"branch_id": f"br_{uuid.uuid4().hex[:8]}", "user_id": user_id, "name": "Koregaon Park", "location": "Pune"},
+    ]
+    await db.branches.insert_many([dict(b) for b in branches])
+
+    now = datetime.now(timezone.utc)
+
+    # Menu items per branch
+    menu_docs = []
+    for b in branches:
+        for name, cat, cost, price in DEMO_MENU:
+            menu_docs.append({
+                "item_id": f"mi_{uuid.uuid4().hex[:8]}",
+                "user_id": user_id,
+                "branch_id": b["branch_id"],
+                "name": name,
+                "category": cat,
+                "cost": cost,
+                "price": price,
+                "units_sold": random.randint(40, 400),
+                "waste_units": random.randint(0, 12),
+            })
+    await db.menu_items.insert_many(menu_docs)
+
+    # Inventory per branch
+    inv_docs = []
+    for b in branches:
+        for name, unit, stock, min_stock, cpu in DEMO_INVENTORY:
+            # Randomize some items to be low stock
+            randomized_stock = stock * random.uniform(0.3, 1.4)
+            inv_docs.append({
+                "item_id": f"inv_{uuid.uuid4().hex[:8]}",
+                "user_id": user_id,
+                "branch_id": b["branch_id"],
+                "name": name,
+                "unit": unit,
+                "stock": round(randomized_stock, 2),
+                "min_stock": min_stock,
+                "cost_per_unit": cpu,
+                "updated_at": now,
+            })
+    await db.inventory.insert_many(inv_docs)
+
+    # Expenses last 60 days
+    exp_docs = []
+    for b in branches:
+        for d in range(60):
+            date = (now - timedelta(days=d)).date().isoformat()
+            for cat in random.sample(DEMO_CATEGORIES, k=random.randint(1, 3)):
+                exp_docs.append({
+                    "expense_id": f"ex_{uuid.uuid4().hex[:8]}",
+                    "user_id": user_id,
+                    "branch_id": b["branch_id"],
+                    "category": cat,
+                    "amount": round(random.uniform(500, 12000), 2),
+                    "note": f"Auto {cat.lower()} entry",
+                    "date": date,
+                })
+    await db.expenses.insert_many(exp_docs)
+
+    # Daily sales aggregates last 90 days
+    sales_docs = []
+    for b in branches:
+        base = random.uniform(18000, 35000)
+        for d in range(90):
+            date = (now - timedelta(days=d)).date().isoformat()
+            total = base * random.uniform(0.7, 1.35)
+            orders = int(total / random.uniform(280, 420))
+            cash = total * random.uniform(0.1, 0.25)
+            upi = total * random.uniform(0.4, 0.6)
+            card = total - cash - upi
+            sales_docs.append({
+                "sale_id": f"s_{uuid.uuid4().hex[:10]}",
+                "user_id": user_id,
+                "branch_id": b["branch_id"],
+                "date": date,
+                "total": round(total, 2),
+                "orders": orders,
+                "cash": round(max(cash, 0), 2),
+                "upi": round(max(upi, 0), 2),
+                "card": round(max(card, 0), 2),
+                "tax": round(total * 0.05, 2),
+            })
+    await db.sales.insert_many(sales_docs)
+
+
+# =================== AUTH ROUTES ===================
+@api_router.post("/auth/session")
+async def auth_session(req: SessionExchangeRequest, response: Response):
+    """Exchange session_id from Emergent Auth for a session_token."""
+    async with httpx.AsyncClient(timeout=15.0) as http:
+        r = await http.get(
+            "https://demobackend.emergentagent.com/auth/v1/env/oauth/session-data",
+            headers={"X-Session-ID": req.session_id},
+        )
+        if r.status_code != 200:
+            raise HTTPException(status_code=401, detail="Invalid session_id")
+        data = r.json()
+
+    email = data["email"]
+    existing = await db.users.find_one({"email": email}, {"_id": 0})
+    if existing:
+        user_id = existing["user_id"]
+        await db.users.update_one(
+            {"user_id": user_id},
+            {"$set": {"name": data.get("name", existing.get("name")), "picture": data.get("picture", existing.get("picture"))}},
+        )
+    else:
+        user_id = f"user_{uuid.uuid4().hex[:12]}"
+        await db.users.insert_one({
+            "user_id": user_id,
+            "email": email,
+            "name": data.get("name", email),
+            "picture": data.get("picture"),
+            "created_at": datetime.now(timezone.utc),
+        })
+        # Seed demo data for new user
+        await seed_user_data(user_id)
+
+    session_token = data["session_token"]
+    expires_at = datetime.now(timezone.utc) + timedelta(days=7)
+    await db.user_sessions.insert_one({
+        "user_id": user_id,
+        "session_token": session_token,
+        "expires_at": expires_at,
+        "created_at": datetime.now(timezone.utc),
+    })
+
+    response.set_cookie(
+        key="session_token",
+        value=session_token,
+        httponly=True,
+        secure=True,
+        samesite="none",
+        max_age=7 * 24 * 60 * 60,
+        path="/",
+    )
+    user_doc = await db.users.find_one({"user_id": user_id}, {"_id": 0})
+    return {"user": user_doc, "session_token": session_token}
+
+
+@api_router.get("/auth/me")
+async def auth_me(request: Request,
+                  session_token: Optional[str] = Cookie(default=None),
+                  authorization: Optional[str] = Header(default=None)):
+    user = await get_current_user(request, session_token, authorization)
+    return user.model_dump()
+
+
+@api_router.post("/auth/logout")
+async def logout(response: Response,
+                 session_token: Optional[str] = Cookie(default=None),
+                 authorization: Optional[str] = Header(default=None)):
+    token = session_token
+    if not token and authorization and authorization.lower().startswith("bearer "):
+        token = authorization.split(" ", 1)[1].strip()
+    if token:
+        await db.user_sessions.delete_one({"session_token": token})
+    response.delete_cookie("session_token", path="/")
+    return {"ok": True}
+
+
+# =================== DEMO LOGIN (for testing) ===================
+class DemoLoginRequest(BaseModel):
+    email: str
+    name: str = "Demo Owner"
+
+
+@api_router.post("/auth/demo-login")
+async def demo_login(req: DemoLoginRequest, response: Response):
+    """Dev/demo-only email login that skips Google. Creates user + session and seeds demo data."""
+    existing = await db.users.find_one({"email": req.email}, {"_id": 0})
+    if existing:
+        user_id = existing["user_id"]
+    else:
+        user_id = f"user_{uuid.uuid4().hex[:12]}"
+        await db.users.insert_one({
+            "user_id": user_id,
+            "email": req.email,
+            "name": req.name,
+            "picture": None,
+            "created_at": datetime.now(timezone.utc),
+        })
+        await seed_user_data(user_id)
+
+    session_token = f"demo_{uuid.uuid4().hex}"
+    expires_at = datetime.now(timezone.utc) + timedelta(days=7)
+    await db.user_sessions.insert_one({
+        "user_id": user_id,
+        "session_token": session_token,
+        "expires_at": expires_at,
+        "created_at": datetime.now(timezone.utc),
+    })
+    response.set_cookie(
+        key="session_token", value=session_token, httponly=True,
+        secure=True, samesite="none", max_age=7 * 24 * 60 * 60, path="/",
+    )
+    user_doc = await db.users.find_one({"user_id": user_id}, {"_id": 0})
+    return {"user": user_doc, "session_token": session_token}
+
+
+# =================== BRANCHES ===================
+@api_router.get("/branches")
+async def list_branches(request: Request,
+                        session_token: Optional[str] = Cookie(default=None),
+                        authorization: Optional[str] = Header(default=None)):
+    user = await get_current_user(request, session_token, authorization)
+    docs = await db.branches.find({"user_id": user.user_id}, {"_id": 0}).to_list(100)
+    return docs
+
+
+# =================== DASHBOARD ===================
+@api_router.get("/dashboard/summary")
+async def dashboard_summary(request: Request, branch_id: Optional[str] = None,
+                            session_token: Optional[str] = Cookie(default=None),
+                            authorization: Optional[str] = Header(default=None)):
+    user = await get_current_user(request, session_token, authorization)
+    q = {"user_id": user.user_id}
+    if branch_id and branch_id != "all":
+        q["branch_id"] = branch_id
+
+    today = datetime.now(timezone.utc).date().isoformat()
+    yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).date().isoformat()
+
+    # Today KPIs
+    today_sales = await db.sales.find({**q, "date": today}, {"_id": 0}).to_list(100)
+    yesterday_sales = await db.sales.find({**q, "date": yesterday}, {"_id": 0}).to_list(100)
+    total_today = sum(s["total"] for s in today_sales)
+    total_yesterday = sum(s["total"] for s in yesterday_sales) or 1
+    orders_today = sum(s["orders"] for s in today_sales)
+    avg_ticket = (total_today / orders_today) if orders_today else 0
+
+    # 7-day sales trend
+    last7 = []
+    for i in range(6, -1, -1):
+        d = (datetime.now(timezone.utc) - timedelta(days=i)).date().isoformat()
+        day_sales = await db.sales.find({**q, "date": d}, {"_id": 0}).to_list(100)
+        last7.append({"date": d, "total": round(sum(s["total"] for s in day_sales), 2)})
+
+    # Payment mode breakdown (last 7 days)
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).date().isoformat()
+    recent = await db.sales.find({**q, "date": {"$gte": cutoff}}, {"_id": 0}).to_list(1000)
+    cash = sum(s["cash"] for s in recent)
+    upi = sum(s["upi"] for s in recent)
+    card = sum(s["card"] for s in recent)
+
+    # Top items
+    menu_q = {"user_id": user.user_id}
+    if branch_id and branch_id != "all":
+        menu_q["branch_id"] = branch_id
+    menu = await db.menu_items.find(menu_q, {"_id": 0}).to_list(500)
+    agg: Dict[str, Dict[str, Any]] = {}
+    for m in menu:
+        a = agg.setdefault(m["name"], {"name": m["name"], "units_sold": 0, "revenue": 0})
+        a["units_sold"] += m["units_sold"]
+        a["revenue"] += m["units_sold"] * m["price"]
+    top = sorted(agg.values(), key=lambda x: x["units_sold"], reverse=True)[:5]
+
+    # Low stock count
+    inv_q = {"user_id": user.user_id}
+    if branch_id and branch_id != "all":
+        inv_q["branch_id"] = branch_id
+    low_stock = await db.inventory.count_documents({**inv_q, "$expr": {"$lt": ["$stock", "$min_stock"]}})
+
+    # 30-day expense total
+    cutoff30 = (datetime.now(timezone.utc) - timedelta(days=30)).date().isoformat()
+    exp_recent = await db.expenses.find({**q, "date": {"$gte": cutoff30}}, {"_id": 0}).to_list(5000)
+    expenses_30d = sum(e["amount"] for e in exp_recent)
+
+    # 30-day revenue and profit
+    sales_30d_docs = await db.sales.find({**q, "date": {"$gte": cutoff30}}, {"_id": 0}).to_list(5000)
+    revenue_30d = sum(s["total"] for s in sales_30d_docs)
+    profit_30d = revenue_30d - expenses_30d
+
+    change_pct = ((total_today - total_yesterday) / total_yesterday) * 100 if total_yesterday else 0
+
+    return {
+        "kpis": {
+            "today_sales": round(total_today, 2),
+            "today_orders": orders_today,
+            "avg_ticket": round(avg_ticket, 2),
+            "today_change_pct": round(change_pct, 2),
+            "profit_30d": round(profit_30d, 2),
+            "revenue_30d": round(revenue_30d, 2),
+            "expenses_30d": round(expenses_30d, 2),
+            "low_stock_count": low_stock,
+        },
+        "sales_7d": last7,
+        "payment_modes": {"cash": round(cash, 2), "upi": round(upi, 2), "card": round(card, 2)},
+        "top_items": top,
+    }
+
+
+@api_router.get("/dashboard/reports")
+async def dashboard_reports(request: Request, period: str = "daily", branch_id: Optional[str] = None,
+                            session_token: Optional[str] = Cookie(default=None),
+                            authorization: Optional[str] = Header(default=None)):
+    user = await get_current_user(request, session_token, authorization)
+    q = {"user_id": user.user_id}
+    if branch_id and branch_id != "all":
+        q["branch_id"] = branch_id
+    sales = await db.sales.find(q, {"_id": 0}).to_list(5000)
+
+    buckets: Dict[str, float] = {}
+    orders_buckets: Dict[str, int] = {}
+
+    def key_for(date_str: str) -> str:
+        d = datetime.fromisoformat(date_str)
+        if period == "daily":
+            return date_str
+        if period == "monthly":
+            return d.strftime("%Y-%m")
+        if period == "yearly":
+            return d.strftime("%Y")
+        return date_str
+
+    for s in sales:
+        k = key_for(s["date"])
+        buckets[k] = buckets.get(k, 0) + s["total"]
+        orders_buckets[k] = orders_buckets.get(k, 0) + s["orders"]
+
+    if period == "daily":
+        keys = sorted(buckets.keys())[-14:]
+    elif period == "monthly":
+        keys = sorted(buckets.keys())[-6:]
+    else:
+        keys = sorted(buckets.keys())[-3:]
+
+    return {
+        "period": period,
+        "points": [{"label": k, "total": round(buckets[k], 2), "orders": orders_buckets[k]} for k in keys],
+    }
+
+
+# =================== INVENTORY ===================
+@api_router.get("/inventory")
+async def list_inventory(request: Request, branch_id: Optional[str] = None,
+                         session_token: Optional[str] = Cookie(default=None),
+                         authorization: Optional[str] = Header(default=None)):
+    user = await get_current_user(request, session_token, authorization)
+    q = {"user_id": user.user_id}
+    if branch_id and branch_id != "all":
+        q["branch_id"] = branch_id
+    items = await db.inventory.find(q, {"_id": 0}).to_list(1000)
+    # Sort: low stock first
+    items.sort(key=lambda x: (x["stock"] >= x["min_stock"], x["name"]))
+    return items
+
+
+@api_router.post("/inventory")
+async def add_inventory(req: AddInventoryRequest, request: Request,
+                        session_token: Optional[str] = Cookie(default=None),
+                        authorization: Optional[str] = Header(default=None)):
+    user = await get_current_user(request, session_token, authorization)
+    branch_id = req.branch_id
+    if not branch_id:
+        first = await db.branches.find_one({"user_id": user.user_id}, {"_id": 0})
+        if not first:
+            raise HTTPException(status_code=400, detail="No branch available")
+        branch_id = first["branch_id"]
+    doc = {
+        "item_id": f"inv_{uuid.uuid4().hex[:8]}",
+        "user_id": user.user_id,
+        "branch_id": branch_id,
+        "name": req.name,
+        "unit": req.unit,
+        "stock": req.stock,
+        "min_stock": req.min_stock,
+        "cost_per_unit": req.cost_per_unit,
+        "updated_at": datetime.now(timezone.utc),
+    }
+    await db.inventory.insert_one(dict(doc))
+    return {k: v for k, v in doc.items()}
+
+
+@api_router.patch("/inventory/{item_id}/stock")
+async def update_stock(item_id: str, req: UpdateStockRequest, request: Request,
+                       session_token: Optional[str] = Cookie(default=None),
+                       authorization: Optional[str] = Header(default=None)):
+    user = await get_current_user(request, session_token, authorization)
+    res = await db.inventory.find_one_and_update(
+        {"item_id": item_id, "user_id": user.user_id},
+        {"$inc": {"stock": req.delta}, "$set": {"updated_at": datetime.now(timezone.utc)}},
+        projection={"_id": 0}, return_document=True,
+    )
+    if not res:
+        raise HTTPException(status_code=404, detail="Item not found")
+    return res
+
+
+# =================== EXPENSES ===================
+@api_router.get("/expenses")
+async def list_expenses(request: Request, branch_id: Optional[str] = None, days: int = 30,
+                        session_token: Optional[str] = Cookie(default=None),
+                        authorization: Optional[str] = Header(default=None)):
+    user = await get_current_user(request, session_token, authorization)
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).date().isoformat()
+    q = {"user_id": user.user_id, "date": {"$gte": cutoff}}
+    if branch_id and branch_id != "all":
+        q["branch_id"] = branch_id
+    items = await db.expenses.find(q, {"_id": 0}).sort("date", -1).to_list(5000)
+
+    # Category breakdown
+    cats: Dict[str, float] = {}
+    for e in items:
+        cats[e["category"]] = cats.get(e["category"], 0) + e["amount"]
+
+    return {
+        "items": items[:200],
+        "total": round(sum(e["amount"] for e in items), 2),
+        "categories": [{"category": k, "amount": round(v, 2)} for k, v in sorted(cats.items(), key=lambda x: -x[1])],
+    }
+
+
+@api_router.post("/expenses")
+async def add_expense(req: AddExpenseRequest, request: Request,
+                      session_token: Optional[str] = Cookie(default=None),
+                      authorization: Optional[str] = Header(default=None)):
+    user = await get_current_user(request, session_token, authorization)
+    branch_id = req.branch_id
+    if not branch_id:
+        first = await db.branches.find_one({"user_id": user.user_id}, {"_id": 0})
+        if not first:
+            raise HTTPException(status_code=400, detail="No branch available")
+        branch_id = first["branch_id"]
+    doc = {
+        "expense_id": f"ex_{uuid.uuid4().hex[:8]}",
+        "user_id": user.user_id,
+        "branch_id": branch_id,
+        "category": req.category,
+        "amount": req.amount,
+        "note": req.note,
+        "date": datetime.now(timezone.utc).date().isoformat(),
+    }
+    await db.expenses.insert_one(dict(doc))
+    return doc
+
+
+# =================== MENU ANALYTICS ===================
+@api_router.get("/menu/analytics")
+async def menu_analytics(request: Request, branch_id: Optional[str] = None,
+                         session_token: Optional[str] = Cookie(default=None),
+                         authorization: Optional[str] = Header(default=None)):
+    user = await get_current_user(request, session_token, authorization)
+    q = {"user_id": user.user_id}
+    if branch_id and branch_id != "all":
+        q["branch_id"] = branch_id
+    items = await db.menu_items.find(q, {"_id": 0}).to_list(1000)
+
+    agg: Dict[str, Dict[str, Any]] = {}
+    for m in items:
+        a = agg.setdefault(m["name"], {
+            "name": m["name"], "category": m["category"], "cost": m["cost"],
+            "price": m["price"], "units_sold": 0, "waste_units": 0,
+        })
+        a["units_sold"] += m["units_sold"]
+        a["waste_units"] += m["waste_units"]
+    for a in agg.values():
+        a["revenue"] = round(a["units_sold"] * a["price"], 2)
+        a["profit"] = round((a["price"] - a["cost"]) * a["units_sold"], 2)
+        a["margin_pct"] = round(((a["price"] - a["cost"]) / a["price"]) * 100, 1) if a["price"] else 0
+
+    out = sorted(agg.values(), key=lambda x: -x["revenue"])
+    return {"items": out}
+
+
+# =================== AI INSIGHTS ===================
+@api_router.get("/ai/insights")
+async def ai_insights(request: Request, branch_id: Optional[str] = None,
+                      session_token: Optional[str] = Cookie(default=None),
+                      authorization: Optional[str] = Header(default=None)):
+    user = await get_current_user(request, session_token, authorization)
+
+    # Build a compact payload of the last 30 days for the LLM
+    summary = await dashboard_summary(request, branch_id, session_token, authorization)
+    menu = await menu_analytics(request, branch_id, session_token, authorization)
+    expenses = await list_expenses(request, branch_id, 30, session_token, authorization)
+
+    top5 = menu["items"][:5]
+    bottom5 = sorted(menu["items"], key=lambda x: x["revenue"])[:5]
+
+    payload = {
+        "kpis": summary["kpis"],
+        "last_7_days_sales": summary["sales_7d"],
+        "payment_modes": summary["payment_modes"],
+        "top_5_menu_by_revenue": [{"name": x["name"], "revenue": x["revenue"], "margin_pct": x["margin_pct"]} for x in top5],
+        "bottom_5_menu": [{"name": x["name"], "revenue": x["revenue"]} for x in bottom5],
+        "expense_categories": expenses["categories"],
+    }
+
+    system = (
+        "You are a senior restaurant business analyst. Given aggregated sales, menu, and expense data, "
+        "produce 4 SHORT insight cards. Return strictly valid JSON: "
+        "{\"insights\": [{\"type\": one of [prediction, recommendation, alert, opportunity], "
+        "\"title\": string, \"message\": string, \"impact\": string}]} "
+        "Keep each message under 220 characters, actionable, specific, using numbers when available. No markdown."
+    )
+
+    try:
+        chat = LlmChat(
+            api_key=EMERGENT_LLM_KEY,
+            session_id=f"insights_{user.user_id}_{uuid.uuid4().hex[:6]}",
+            system_message=system,
+        ).with_model("anthropic", "claude-sonnet-4-5-20250929")
+
+        msg = UserMessage(text=f"Data:\n{payload}\n\nReturn only JSON.")
+        raw = await chat.send_message(msg)
+
+        import json as _json
+        text = raw if isinstance(raw, str) else str(raw)
+        # Extract JSON
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end != -1:
+            text = text[start:end + 1]
+        parsed = _json.loads(text)
+        insights = parsed.get("insights", [])[:4]
+    except Exception as e:
+        logger.warning(f"LLM insight fallback: {e}")
+        insights = [
+            {"type": "prediction", "title": "Sales Forecast",
+             "message": f"Based on 7-day trend, expect ~₹{int(sum(p['total'] for p in summary['sales_7d']) / 7):,} avg daily revenue next week.",
+             "impact": "medium"},
+            {"type": "recommendation", "title": "Promote Top Item",
+             "message": f"{top5[0]['name'] if top5 else 'Your best seller'} drives highest revenue — feature it in combos to lift AOV.",
+             "impact": "high"},
+            {"type": "alert", "title": "Low Stock Items",
+             "message": f"{summary['kpis']['low_stock_count']} inventory items below threshold. Reorder before weekend.",
+             "impact": "high"},
+            {"type": "opportunity", "title": "Expense Review",
+             "message": f"Top expense: {expenses['categories'][0]['category'] if expenses['categories'] else 'N/A'}. Negotiate vendor contracts to save 8-12%.",
+             "impact": "medium"},
+        ]
+
+    return {"insights": insights, "generated_at": datetime.now(timezone.utc).isoformat()}
+
+
+# =================== CSV IMPORT ===================
+class CSVImportRequest(BaseModel):
+    type: str  # "sales" | "expenses"
+    rows: List[Dict[str, Any]]
+    branch_id: Optional[str] = None
+
+
+@api_router.post("/import/csv")
+async def import_csv(req: CSVImportRequest, request: Request,
+                     session_token: Optional[str] = Cookie(default=None),
+                     authorization: Optional[str] = Header(default=None)):
+    user = await get_current_user(request, session_token, authorization)
+    branch_id = req.branch_id
+    if not branch_id:
+        first = await db.branches.find_one({"user_id": user.user_id}, {"_id": 0})
+        if not first:
+            raise HTTPException(status_code=400, detail="No branch available")
+        branch_id = first["branch_id"]
+
+    inserted = 0
+    if req.type == "sales":
+        docs = []
+        for row in req.rows:
+            total = float(row.get("total", 0))
+            docs.append({
+                "sale_id": f"s_{uuid.uuid4().hex[:10]}",
+                "user_id": user.user_id,
+                "branch_id": branch_id,
+                "date": row.get("date", datetime.now(timezone.utc).date().isoformat()),
+                "total": total,
+                "orders": int(row.get("orders", 1)),
+                "cash": float(row.get("cash", total * 0.2)),
+                "upi": float(row.get("upi", total * 0.5)),
+                "card": float(row.get("card", total * 0.3)),
+                "tax": float(row.get("tax", total * 0.05)),
+            })
+        if docs:
+            await db.sales.insert_many(docs)
+            inserted = len(docs)
+    elif req.type == "expenses":
+        docs = []
+        for row in req.rows:
+            docs.append({
+                "expense_id": f"ex_{uuid.uuid4().hex[:8]}",
+                "user_id": user.user_id,
+                "branch_id": branch_id,
+                "category": row.get("category", "Misc"),
+                "amount": float(row.get("amount", 0)),
+                "note": row.get("note", "CSV import"),
+                "date": row.get("date", datetime.now(timezone.utc).date().isoformat()),
+            })
+        if docs:
+            await db.expenses.insert_many(docs)
+            inserted = len(docs)
+    else:
+        raise HTTPException(status_code=400, detail="Unsupported type. Use 'sales' or 'expenses'.")
+
+    return {"ok": True, "inserted": inserted}
+
+
 @api_router.get("/")
 async def root():
-    return {"message": "Hello World"}
+    return {"message": "Restaurant Management API", "status": "ok"}
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.dict()
-    status_obj = StatusCheck(**status_dict)
-    _ = await db.status_checks.insert_one(status_obj.dict())
-    return status_obj
 
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    status_checks = await db.status_checks.find().to_list(1000)
-    return [StatusCheck(**status_check) for status_check in status_checks]
-
-# Include the router in the main app
 app.include_router(api_router)
 
 app.add_middleware(
@@ -63,12 +771,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
