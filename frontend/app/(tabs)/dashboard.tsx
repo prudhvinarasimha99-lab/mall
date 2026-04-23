@@ -12,12 +12,15 @@ import { theme, chartConfig } from "../../constants/theme";
 import { useAuth } from "../../lib/auth";
 import { BranchPicker, inr } from "../../components/BranchPicker";
 import { Avatar } from "../../components/Avatar";
+import { useAiContext } from "../../lib/aiContext";
 
 const W = Dimensions.get("window").width;
 
 export default function Dashboard() {
   const { user, logout } = useAuth();
   const router = useRouter();
+  const { setKey } = useAiContext();
+  useEffect(() => { setKey("dashboard"); }, [setKey]);
   const [branches, setBranches] = useState<any[]>([]);
   const [branchId, setBranchId] = useState("all");
   const [data, setData] = useState<any>(null);
@@ -85,6 +88,24 @@ export default function Dashboard() {
           <Kpi testID="kpi-today-orders" label="Orders Today" value={String(k.today_orders)} />
           <Kpi testID="kpi-avg-ticket" label="Avg Ticket" value={inr(k.avg_ticket)} />
           <Kpi testID="kpi-profit-30d" label="30d Profit" value={inr(k.profit_30d)} tone={k.profit_30d >= 0 ? "success" : "danger"} />
+        </View>
+
+        {/* Quick Actions — Import Data */}
+        <View style={styles.quickWrap}>
+          <View style={styles.quickHeader}>
+            <Text style={styles.quickTitle}>Quick Actions</Text>
+            <Text style={styles.quickSub}>Import from anywhere</Text>
+          </View>
+          <View style={styles.quickGrid}>
+            <QuickAction testID="qa-csv" icon="document-text" color="#10B981" label="Import CSV"
+              onPress={() => router.push("/(tabs)/integrations")} />
+            <QuickAction testID="qa-excel" icon="grid" color="#059669" label="Upload Excel"
+              onPress={() => router.push("/(tabs)/integrations")} />
+            <QuickAction testID="qa-pdf" icon="document" color="#EF4444" label="Upload PDF"
+              onPress={() => router.push("/(tabs)/integrations")} />
+            <QuickAction testID="qa-sync" icon="sync" color="#3B82F6" label="Sync Data"
+              onPress={() => load()} />
+          </View>
         </View>
 
         {/* Sales Trend */}
@@ -183,6 +204,19 @@ function PmRow({ label, val, total, color }: { label: string; val: number; total
   );
 }
 
+function QuickAction({
+  testID, icon, color, label, onPress,
+}: { testID: string; icon: any; color: string; label: string; onPress: () => void }) {
+  return (
+    <TouchableOpacity testID={testID} onPress={onPress} style={styles.qaCard} activeOpacity={0.8}>
+      <View style={[styles.qaIcon, { backgroundColor: color + "25" }]}>
+        <Ionicons name={icon} size={20} color={color} />
+      </View>
+      <Text style={styles.qaLabel}>{label}</Text>
+    </TouchableOpacity>
+  );
+}
+
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: theme.colors.background },
   center: { flex: 1, alignItems: "center", justifyContent: "center" },
@@ -201,6 +235,17 @@ const styles = StyleSheet.create({
     borderWidth: 1, borderColor: theme.colors.border, alignItems: "center", justifyContent: "center",
   },
   grid: { flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", marginBottom: 8 },
+  quickWrap: { marginTop: 12 },
+  quickHeader: { flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", marginBottom: 12 },
+  quickTitle: { color: theme.colors.text.primary, fontSize: 15, fontWeight: "700" },
+  quickSub: { color: theme.colors.text.tertiary, fontSize: 11, letterSpacing: 0.5 },
+  quickGrid: { flexDirection: "row", gap: 10 },
+  qaCard: {
+    flex: 1, backgroundColor: theme.colors.surface, padding: 14, borderRadius: 12,
+    borderWidth: 1, borderColor: theme.colors.border, alignItems: "center",
+  },
+  qaIcon: { width: 36, height: 36, borderRadius: 10, alignItems: "center", justifyContent: "center", marginBottom: 8 },
+  qaLabel: { color: theme.colors.text.primary, fontSize: 11, fontWeight: "600", textAlign: "center" },
   kpi: {
     width: "48.5%", backgroundColor: theme.colors.surface, borderRadius: 12, padding: 16,
     marginBottom: 12, borderWidth: 1, borderColor: theme.colors.border,

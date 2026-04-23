@@ -8,6 +8,7 @@ import { Ionicons } from "@expo/vector-icons";
 import api from "../../lib/api";
 import { theme } from "../../constants/theme";
 import { BranchPicker, inr } from "../../components/BranchPicker";
+import { useAiContext } from "../../lib/aiContext";
 
 const CATEGORY_COLORS: Record<string, string> = {
   Rent: "#3B82F6",
@@ -20,6 +21,8 @@ const CATEGORY_COLORS: Record<string, string> = {
 const CATS = ["Rent", "Electricity", "Gas", "Salaries", "Vendors", "Misc"];
 
 export default function Expenses() {
+  const { setKey } = useAiContext();
+  useEffect(() => { setKey("expenses"); }, [setKey]);
   const [branches, setBranches] = useState<any[]>([]);
   const [branchId, setBranchId] = useState("all");
   const [data, setData] = useState<any>(null);

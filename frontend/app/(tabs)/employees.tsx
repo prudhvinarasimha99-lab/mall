@@ -8,6 +8,7 @@ import { Ionicons } from "@expo/vector-icons";
 import api from "../../lib/api";
 import { theme } from "../../constants/theme";
 import { BranchPicker, inr } from "../../components/BranchPicker";
+import { useAiContext } from "../../lib/aiContext";
 
 const STATUS_META: Record<string, { label: string; color: string; bg: string }> = {
   present: { label: "Present", color: theme.colors.semantic.success, bg: theme.colors.semantic.successBg },
@@ -20,6 +21,8 @@ const STATUS_META: Record<string, { label: string; color: string; bg: string }> 
 const SHIFTS = ["Morning", "Evening", "Night"];
 
 export default function Employees() {
+  const { setKey } = useAiContext();
+  useEffect(() => { setKey("staff"); }, [setKey]);
   const [branches, setBranches] = useState<any[]>([]);
   const [branchId, setBranchId] = useState("all");
   const [data, setData] = useState<any>(null);

@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   View, Text, StyleSheet, ScrollView, TouchableOpacity, TextInput,
   Alert, ActivityIndicator,
@@ -11,8 +11,11 @@ import { useAuth } from "../../lib/auth";
 import { theme } from "../../constants/theme";
 import { AVATARS } from "../../constants/avatars";
 import { Avatar } from "../../components/Avatar";
+import { useAiContext } from "../../lib/aiContext";
 
 export default function Profile() {
+  const { setKey } = useAiContext();
+  useEffect(() => { setKey("profile"); }, [setKey]);
   const { user, updateUser, logout } = useAuth();
   const [name, setName] = useState(user?.name || "");
   const [avatarId, setAvatarId] = useState<string | null>(user?.avatar_id || null);

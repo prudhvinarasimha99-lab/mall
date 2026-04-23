@@ -4,8 +4,11 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import api from "../../lib/api";
 import { theme } from "../../constants/theme";
 import { BranchPicker, inr } from "../../components/BranchPicker";
+import { useAiContext } from "../../lib/aiContext";
 
 export default function Menu() {
+  const { setKey } = useAiContext();
+  useEffect(() => { setKey("menu"); }, [setKey]);
   const [branches, setBranches] = useState<any[]>([]);
   const [branchId, setBranchId] = useState("all");
   const [items, setItems] = useState<any[]>([]);

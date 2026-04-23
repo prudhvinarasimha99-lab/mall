@@ -8,8 +8,11 @@ import { Ionicons } from "@expo/vector-icons";
 import api from "../../lib/api";
 import { theme } from "../../constants/theme";
 import { BranchPicker, inr } from "../../components/BranchPicker";
+import { useAiContext } from "../../lib/aiContext";
 
 export default function Inventory() {
+  const { setKey } = useAiContext();
+  useEffect(() => { setKey("inventory"); }, [setKey]);
   const [branches, setBranches] = useState<any[]>([]);
   const [branchId, setBranchId] = useState("all");
   const [items, setItems] = useState<any[]>([]);

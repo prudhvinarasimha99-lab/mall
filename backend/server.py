@@ -907,6 +907,135 @@ async def ai_insights(request: Request, branch_id: Optional[str] = None,
     return {"insights": insights, "generated_at": datetime.now(timezone.utc).isoformat()}
 
 
+# =================== AI ===================
+class AiAskRequest(BaseModel):
+    context: str  # dashboard | inventory | expenses | staff | menu
+    question: str
+    branch_id: Optional[str] = None
+
+
+CONTEXT_PROMPTS = {
+    "dashboard": "You are an executive restaurant advisor. Use the sales & KPI data to answer concisely (<120 words) with numbers.",
+    "inventory": "You are a restaurant inventory manager. Focus on low-stock, food cost and reorder priority. <120 words.",
+    "expenses": "You are a restaurant CFO. Identify biggest cost buckets and saving opportunities. <120 words.",
+    "staff": "You are a restaurant HR manager. Analyse attendance, shifts, payroll. <120 words.",
+    "menu": "You are a restaurant menu consultant. Recommend pricing, promotion, margin optimisation. <120 words.",
+}
+
+SUGGESTED_QUESTIONS = {
+    "dashboard": [
+        "Summarise today's sales performance",
+        "Which payment mode dominates?",
+        "What is my 30-day profit trend?",
+    ],
+    "inventory": [
+        "Which items are critically low?",
+        "What should I reorder first?",
+        "Estimate my inventory value",
+    ],
+    "expenses": [
+        "What is my biggest cost this month?",
+        "Where can I cut 10% expenses?",
+        "Which category is rising the fastest?",
+    ],
+    "staff": [
+        "Who has the highest attendance?",
+        "Estimate this month's payroll liability",
+        "Any attendance red-flags?",
+    ],
+    "menu": [
+        "Which items have the best margin?",
+        "What combos should I promote?",
+        "Which items are under-performing?",
+    ],
+}
+
+
+async def _context_payload(user_id: str, context: str, branch_id: Optional[str], request: Request,
+                           session_token: Optional[str], authorization: Optional[str]) -> Dict[str, Any]:
+    """Build a small, relevant data snapshot for the AI context."""
+    q = {"user_id": user_id}
+    if branch_id and branch_id != "all":
+        q["branch_id"] = branch_id
+
+    if context == "dashboard":
+        summary = await dashboard_summary(request, branch_id, session_token, authorization)
+        return {"kpis": summary["kpis"], "sales_7d": summary["sales_7d"],
+                "payment_modes": summary["payment_modes"], "top_items": summary["top_items"]}
+
+    if context == "inventory":
+        items = await db.inventory.find(q, {"_id": 0}).to_list(500)
+        low = [i for i in items if i["stock"] < i["min_stock"]]
+        total_value = sum(i["stock"] * i["cost_per_unit"] for i in items)
+        return {
+            "total_items": len(items),
+            "low_stock": [{"name": i["name"], "stock": i["stock"], "min_stock": i["min_stock"], "unit": i["unit"]} for i in low[:20]],
+            "top_value": sorted(
+                [{"name": i["name"], "value": round(i["stock"] * i["cost_per_unit"], 2)} for i in items],
+                key=lambda x: -x["value"],
+            )[:10],
+            "total_inventory_value": round(total_value, 2),
+        }
+
+    if context == "expenses":
+        data = await list_expenses(request, branch_id, 30, session_token, authorization)
+        return {"total_30d": data["total"], "categories": data["categories"], "recent": data["items"][:10]}
+
+    if context == "staff":
+        emp = await list_employees(request, branch_id, session_token, authorization)
+        return {
+            "total_employees": emp["total_employees"],
+            "present_today": emp["present_today"],
+            "total_monthly_salary": emp["total_monthly_salary"],
+            "by_shift": {
+                s: sum(1 for e in emp["employees"] if e["shift"] == s)
+                for s in ("Morning", "Evening", "Night")
+            },
+        }
+
+    if context == "menu":
+        m = await menu_analytics(request, branch_id, session_token, authorization)
+        return {
+            "top_revenue": m["items"][:5],
+            "low_revenue": sorted(m["items"], key=lambda x: x["revenue"])[:5],
+            "high_margin": sorted(m["items"], key=lambda x: -x["margin_pct"])[:5],
+        }
+    return {}
+
+
+@api_router.get("/ai/suggestions")
+async def ai_suggestions(context: str = "dashboard"):
+    return {"suggestions": SUGGESTED_QUESTIONS.get(context, SUGGESTED_QUESTIONS["dashboard"])}
+
+
+@api_router.post("/ai/ask")
+async def ai_ask(req: AiAskRequest, request: Request,
+                 session_token: Optional[str] = Cookie(default=None),
+                 authorization: Optional[str] = Header(default=None)):
+    user = await get_current_user(request, session_token, authorization)
+    ctx = req.context if req.context in CONTEXT_PROMPTS else "dashboard"
+    data = await _context_payload(user.user_id, ctx, req.branch_id, request, session_token, authorization)
+
+    system = (
+        f"{CONTEXT_PROMPTS[ctx]} Only use the data provided. "
+        "Use Indian rupee ₹ formatting. Return plain text (no markdown)."
+    )
+    try:
+        chat = LlmChat(
+            api_key=EMERGENT_LLM_KEY,
+            session_id=f"ask_{user.user_id}_{uuid.uuid4().hex[:6]}",
+            system_message=system,
+        ).with_model("anthropic", "claude-sonnet-4-5-20250929")
+        msg = UserMessage(text=f"Context ({ctx}) data:\n{data}\n\nUser question: {req.question}")
+        raw = await chat.send_message(msg)
+        answer = raw if isinstance(raw, str) else str(raw)
+    except Exception as e:
+        logger.warning(f"AI ask failed: {e}")
+        answer = "Sorry, I could not reach the AI service right now. Please try again."
+
+    return {"answer": answer.strip(), "context": ctx}
+
+
 # =================== CSV IMPORT ===================
 class CSVImportRequest(BaseModel):
     type: str  # "sales" | "expenses"
