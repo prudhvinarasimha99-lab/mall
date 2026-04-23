@@ -37,7 +37,19 @@ class User(BaseModel):
     email: str
     name: str
     picture: Optional[str] = None
+    avatar_id: Optional[str] = None
+    business_name: Optional[str] = None
+    gst_number: Optional[str] = None
+    logo_url: Optional[str] = None
     created_at: datetime
+
+
+class ProfileUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    avatar_id: Optional[str] = None
+    business_name: Optional[str] = None
+    gst_number: Optional[str] = None
+    logo_url: Optional[str] = None
 
 class SessionExchangeRequest(BaseModel):
     session_id: str
@@ -358,6 +370,20 @@ async def demo_login(req: DemoLoginRequest, response: Response):
     )
     user_doc = await db.users.find_one({"user_id": user_id}, {"_id": 0})
     return {"user": user_doc, "session_token": session_token}
+
+
+# =================== PROFILE ===================
+@api_router.patch("/profile")
+async def update_profile(req: ProfileUpdateRequest, request: Request,
+                         session_token: Optional[str] = Cookie(default=None),
+                         authorization: Optional[str] = Header(default=None)):
+    user = await get_current_user(request, session_token, authorization)
+    updates = {k: v for k, v in req.model_dump().items() if v is not None}
+    if not updates:
+        raise HTTPException(status_code=400, detail="No fields to update")
+    await db.users.update_one({"user_id": user.user_id}, {"$set": updates})
+    user_doc = await db.users.find_one({"user_id": user.user_id}, {"_id": 0})
+    return user_doc
 
 
 # =================== BRANCHES ===================

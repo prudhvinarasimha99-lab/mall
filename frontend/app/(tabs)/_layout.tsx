@@ -69,6 +69,13 @@ export default function TabsLayout() {
           tabBarIcon: ({ color, size }) => <Ionicons name="sparkles-outline" size={size ?? 22} color={color} />,
         }}
       />
+      <Tabs.Screen
+        name="profile"
+        options={{
+          title: "Profile",
+          tabBarIcon: ({ color, size }) => <Ionicons name="person-circle-outline" size={size ?? 22} color={color} />,
+        }}
+      />
     </Tabs>
   );
 }

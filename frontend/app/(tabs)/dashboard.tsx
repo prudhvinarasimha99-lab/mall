@@ -11,6 +11,7 @@ import api from "../../lib/api";
 import { theme, chartConfig } from "../../constants/theme";
 import { useAuth } from "../../lib/auth";
 import { BranchPicker, inr } from "../../components/BranchPicker";
+import { Avatar } from "../../components/Avatar";
 
 const W = Dimensions.get("window").width;
 
@@ -67,9 +68,10 @@ export default function Dashboard() {
           <View style={{ flex: 1 }}>
             <Text style={styles.greeting}>Good day,</Text>
             <Text testID="dashboard-user-name" style={styles.name}>{user?.name?.split(" ")[0] || "Owner"}</Text>
+            {user?.business_name ? <Text style={styles.business}>{user.business_name}</Text> : null}
           </View>
-          <TouchableOpacity testID="logout-button" onPress={logout} style={styles.iconBtn}>
-            <Ionicons name="log-out-outline" size={20} color={theme.colors.text.primary} />
+          <TouchableOpacity testID="profile-button" onPress={() => router.push("/(tabs)/profile")} style={styles.avatarBtn} activeOpacity={0.8}>
+            <Avatar avatarId={user?.avatar_id} name={user?.name} size={40} />
           </TouchableOpacity>
         </View>
 
@@ -188,6 +190,12 @@ const styles = StyleSheet.create({
   header: { flexDirection: "row", alignItems: "center", marginBottom: 20 },
   greeting: { color: theme.colors.text.tertiary, fontSize: 12, letterSpacing: 1 },
   name: { color: theme.colors.text.primary, fontSize: 24, fontWeight: "800", marginTop: 2 },
+  business: { color: theme.colors.brand.primary, fontSize: 12, fontWeight: "600", marginTop: 4 },
+  avatarBtn: {
+    width: 44, height: 44, borderRadius: 22,
+    borderWidth: 1, borderColor: theme.colors.border,
+    alignItems: "center", justifyContent: "center", overflow: "hidden",
+  },
   iconBtn: {
     width: 40, height: 40, borderRadius: 20, backgroundColor: theme.colors.surface,
     borderWidth: 1, borderColor: theme.colors.border, alignItems: "center", justifyContent: "center",

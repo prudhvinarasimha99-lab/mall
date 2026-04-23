@@ -7,6 +7,10 @@ type User = {
   email: string;
   name: string;
   picture?: string | null;
+  avatar_id?: string | null;
+  business_name?: string | null;
+  gst_number?: string | null;
+  logo_url?: string | null;
 };
 
 type AuthCtx = {
@@ -63,7 +67,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   return (
-    <Ctx.Provider value={{ user, loading, loginWithSessionId, demoLogin, logout, refresh }}>
+    <Ctx.Provider value={{ user, loading, loginWithSessionId, demoLogin, logout, refresh,
+      updateUser: (patch) => setUser((u) => (u ? { ...u, ...patch } : u)) }}>
       {children}
     </Ctx.Provider>
   );
