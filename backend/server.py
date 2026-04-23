@@ -256,6 +256,9 @@ async def seed_user_data(user_id: str):
             })
     await db.sales.insert_many(sales_docs)
 
+    # Employees + 30 days attendance
+    await seed_employees(user_id, branches)
+
 
 # =================== AUTH ROUTES ===================
 @api_router.post("/auth/session")
@@ -370,6 +373,188 @@ async def demo_login(req: DemoLoginRequest, response: Response):
     )
     user_doc = await db.users.find_one({"user_id": user_id}, {"_id": 0})
     return {"user": user_doc, "session_token": session_token}
+
+
+# =================== EMPLOYEES ===================
+class EmployeeCreate(BaseModel):
+    name: str
+    role: str
+    branch_id: Optional[str] = None
+    monthly_salary: float
+    phone: Optional[str] = ""
+    shift: str = "Morning"  # Morning | Evening | Night
+
+
+class AttendanceRequest(BaseModel):
+    employee_id: str
+    status: str  # present | absent | leave | half
+    date: Optional[str] = None  # YYYY-MM-DD
+
+
+DEMO_EMPLOYEES = [
+    ("Rahul Sharma", "Head Chef", 55000, "Morning"),
+    ("Priya Verma", "Sous Chef", 38000, "Morning"),
+    ("Ankit Patel", "Waiter", 18000, "Evening"),
+    ("Neha Gupta", "Cashier", 22000, "Morning"),
+    ("Vikram Singh", "Kitchen Helper", 16000, "Night"),
+    ("Deepa Iyer", "Manager", 48000, "Morning"),
+    ("Arjun Rao", "Waiter", 18000, "Evening"),
+    ("Sana Khan", "Barista", 20000, "Morning"),
+]
+
+
+async def seed_employees(user_id: str, branches: List[Dict[str, Any]]):
+    docs = []
+    now = datetime.now(timezone.utc)
+    for b in branches:
+        for name, role, salary, shift in DEMO_EMPLOYEES:
+            emp_id = f"emp_{uuid.uuid4().hex[:8]}"
+            docs.append({
+                "employee_id": emp_id,
+                "user_id": user_id,
+                "branch_id": b["branch_id"],
+                "name": name,
+                "role": role,
+                "phone": f"+91 9{random.randint(100000000, 999999999)}",
+                "monthly_salary": salary,
+                "shift": shift,
+                "joined": (now - timedelta(days=random.randint(60, 720))).date().isoformat(),
+            })
+    if docs:
+        await db.employees.insert_many([dict(d) for d in docs])
+        # Seed 30 days of attendance for each employee
+        att_docs = []
+        for d in docs:
+            for offset in range(30):
+                date_str = (now - timedelta(days=offset)).date().isoformat()
+                # 85% present, 5% leave, 5% half, 5% absent
+                rnd = random.random()
+                status = "present" if rnd < 0.85 else "leave" if rnd < 0.9 else "half" if rnd < 0.95 else "absent"
+                att_docs.append({
+                    "employee_id": d["employee_id"],
+                    "user_id": user_id,
+                    "branch_id": d["branch_id"],
+                    "date": date_str,
+                    "status": status,
+                })
+        if att_docs:
+            await db.attendance.insert_many(att_docs)
+
+
+@api_router.get("/employees")
+async def list_employees(request: Request, branch_id: Optional[str] = None,
+                        session_token: Optional[str] = Cookie(default=None),
+                        authorization: Optional[str] = Header(default=None)):
+    user = await get_current_user(request, session_token, authorization)
+    q = {"user_id": user.user_id}
+    if branch_id and branch_id != "all":
+        q["branch_id"] = branch_id
+    employees = await db.employees.find(q, {"_id": 0}).to_list(500)
+
+    # Get today's attendance status for each
+    today = datetime.now(timezone.utc).date().isoformat()
+    emp_ids = [e["employee_id"] for e in employees]
+    today_att = await db.attendance.find(
+        {"user_id": user.user_id, "date": today, "employee_id": {"$in": emp_ids}},
+        {"_id": 0}
+    ).to_list(1000)
+    att_map = {a["employee_id"]: a["status"] for a in today_att}
+
+    for e in employees:
+        e["today_status"] = att_map.get(e["employee_id"], "unmarked")
+
+    total_salary = sum(e["monthly_salary"] for e in employees)
+    present_today = sum(1 for e in employees if e["today_status"] == "present")
+
+    return {
+        "employees": sorted(employees, key=lambda x: x["name"]),
+        "total_employees": len(employees),
+        "total_monthly_salary": total_salary,
+        "present_today": present_today,
+    }
+
+
+@api_router.post("/employees")
+async def add_employee(req: EmployeeCreate, request: Request,
+                       session_token: Optional[str] = Cookie(default=None),
+                       authorization: Optional[str] = Header(default=None)):
+    user = await get_current_user(request, session_token, authorization)
+    branch_id = req.branch_id
+    if not branch_id:
+        first = await db.branches.find_one({"user_id": user.user_id}, {"_id": 0})
+        if not first:
+            raise HTTPException(status_code=400, detail="No branch available")
+        branch_id = first["branch_id"]
+    doc = {
+        "employee_id": f"emp_{uuid.uuid4().hex[:8]}",
+        "user_id": user.user_id,
+        "branch_id": branch_id,
+        "name": req.name,
+        "role": req.role,
+        "phone": req.phone or "",
+        "monthly_salary": req.monthly_salary,
+        "shift": req.shift,
+        "joined": datetime.now(timezone.utc).date().isoformat(),
+    }
+    await db.employees.insert_one(dict(doc))
+    return doc
+
+
+@api_router.post("/employees/attendance")
+async def mark_attendance(req: AttendanceRequest, request: Request,
+                          session_token: Optional[str] = Cookie(default=None),
+                          authorization: Optional[str] = Header(default=None)):
+    user = await get_current_user(request, session_token, authorization)
+    if req.status not in ("present", "absent", "leave", "half", "unmarked"):
+        raise HTTPException(status_code=400, detail="Invalid status")
+    date = req.date or datetime.now(timezone.utc).date().isoformat()
+    emp = await db.employees.find_one({"employee_id": req.employee_id, "user_id": user.user_id}, {"_id": 0})
+    if not emp:
+        raise HTTPException(status_code=404, detail="Employee not found")
+
+    if req.status == "unmarked":
+        await db.attendance.delete_one({"user_id": user.user_id, "employee_id": req.employee_id, "date": date})
+    else:
+        await db.attendance.update_one(
+            {"user_id": user.user_id, "employee_id": req.employee_id, "date": date},
+            {"$set": {
+                "user_id": user.user_id, "employee_id": req.employee_id,
+                "branch_id": emp["branch_id"], "date": date, "status": req.status,
+            }},
+            upsert=True,
+        )
+    return {"ok": True, "employee_id": req.employee_id, "status": req.status, "date": date}
+
+
+@api_router.get("/employees/{employee_id}/summary")
+async def employee_summary(employee_id: str, request: Request,
+                           session_token: Optional[str] = Cookie(default=None),
+                           authorization: Optional[str] = Header(default=None)):
+    user = await get_current_user(request, session_token, authorization)
+    emp = await db.employees.find_one({"employee_id": employee_id, "user_id": user.user_id}, {"_id": 0})
+    if not emp:
+        raise HTTPException(status_code=404, detail="Employee not found")
+
+    # Last 30 days attendance
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=30)).date().isoformat()
+    att = await db.attendance.find(
+        {"user_id": user.user_id, "employee_id": employee_id, "date": {"$gte": cutoff}},
+        {"_id": 0},
+    ).sort("date", -1).to_list(100)
+
+    counts = {"present": 0, "absent": 0, "leave": 0, "half": 0}
+    for a in att:
+        counts[a["status"]] = counts.get(a["status"], 0) + 1
+
+    working_days = counts["present"] + counts["half"] * 0.5
+    estimated_pay = round((emp["monthly_salary"] / 30) * working_days, 2)
+
+    return {
+        "employee": emp,
+        "attendance_30d": att,
+        "counts_30d": counts,
+        "estimated_pay_30d": estimated_pay,
+    }
 
 
 # =================== PROFILE ===================

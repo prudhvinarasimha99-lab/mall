@@ -26,6 +26,9 @@ export default function Expenses() {
   const [loading, setLoading] = useState(true);
   const [modal, setModal] = useState(false);
   const [form, setForm] = useState({ category: "Rent", amount: "", note: "" });
+  const [csvModal, setCsvModal] = useState(false);
+  const [csvText, setCsvText] = useState("");
+  const [importing, setImporting] = useState(false);
 
   const load = useCallback(async (bid = branchId) => {
     const [b, r] = await Promise.all([
@@ -55,6 +58,37 @@ export default function Expenses() {
     }
   };
 
+  const importCsv = async () => {
+    const lines = csvText.trim().split("\n").filter(Boolean);
+    if (lines.length < 2) {
+      Alert.alert("Invalid CSV", "Need header row + at least 1 data row.");
+      return;
+    }
+    const header = lines[0].split(",").map((h) => h.trim().toLowerCase());
+    const rows = lines.slice(1).map((line) => {
+      const cells = line.split(",").map((c) => c.trim());
+      const row: Record<string, any> = {};
+      header.forEach((h, i) => { row[h] = cells[i]; });
+      return row;
+    });
+    try {
+      setImporting(true);
+      const r = await api.post("/import/csv", {
+        type: "expenses",
+        rows,
+        branch_id: branchId !== "all" ? branchId : undefined,
+      });
+      Alert.alert("Imported", `${r.data.inserted} expenses added`);
+      setCsvModal(false);
+      setCsvText("");
+      load();
+    } catch (e: any) {
+      Alert.alert("Error", e?.response?.data?.detail || "Unable to import CSV");
+    } finally {
+      setImporting(false);
+    }
+  };
+
   if (loading || !data) {
     return <SafeAreaView style={styles.safe}><View style={styles.center}><ActivityIndicator color={theme.colors.brand.primary} /></View></SafeAreaView>;
   }
@@ -66,8 +100,14 @@ export default function Expenses() {
       <ScrollView contentContainerStyle={styles.scroll}
                   refreshControl={<RefreshControl tintColor="#fff" refreshing={false} onRefresh={() => load()} />}>
         <View style={styles.header}>
-          <Text style={styles.title}>Expenses</Text>
-          <Text style={styles.sub}>Last 30 days · {inr(data.total)}</Text>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.title}>Expenses</Text>
+            <Text style={styles.sub}>Last 30 days · {inr(data.total)}</Text>
+          </View>
+          <TouchableOpacity testID="csv-import-btn" onPress={() => setCsvModal(true)} style={styles.csvBtn}>
+            <Ionicons name="cloud-upload-outline" size={16} color={theme.colors.brand.primary} />
+            <Text style={styles.csvBtnText}>Import CSV</Text>
+          </TouchableOpacity>
         </View>
 
         <View style={{ marginBottom: 20 }}>
@@ -152,6 +192,33 @@ export default function Expenses() {
           </View>
         </View>
       </Modal>
+      <Modal visible={csvModal} animationType="slide" transparent onRequestClose={() => setCsvModal(false)}>
+        <View style={styles.modalBg}>
+          <View style={styles.modalCard}>
+            <Text style={styles.modalTitle}>Import Expenses from CSV</Text>
+            <Text style={styles.csvHint}>Paste CSV with columns: date,category,amount,note</Text>
+            <Text style={styles.csvExample}>Example:{"\n"}date,category,amount,note{"\n"}2026-04-21,Gas,1200,Tank refill</Text>
+            <TextInput
+              testID="csv-textarea"
+              placeholder="Paste CSV here…"
+              placeholderTextColor={theme.colors.text.tertiary}
+              value={csvText}
+              onChangeText={setCsvText}
+              multiline
+              numberOfLines={8}
+              style={[styles.input, { minHeight: 140, textAlignVertical: "top" }]}
+            />
+            <View style={{ flexDirection: "row", gap: 12, marginTop: 8 }}>
+              <TouchableOpacity style={[styles.modalBtn, styles.btnGhost]} onPress={() => setCsvModal(false)}>
+                <Text style={{ color: theme.colors.text.primary, fontWeight: "600" }}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity testID="csv-submit" style={[styles.modalBtn, styles.btnPrimary]} onPress={importCsv} disabled={importing}>
+                <Text style={{ color: "#fff", fontWeight: "700" }}>{importing ? "Importing…" : "Import"}</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -160,7 +227,15 @@ const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: theme.colors.background },
   center: { flex: 1, alignItems: "center", justifyContent: "center" },
   scroll: { padding: 24, paddingBottom: 120 },
-  header: { marginBottom: 16 },
+  header: { marginBottom: 16, flexDirection: "row", alignItems: "center" },
+  csvBtn: {
+    flexDirection: "row", alignItems: "center", gap: 6,
+    paddingHorizontal: 12, paddingVertical: 8, borderRadius: 999,
+    backgroundColor: theme.colors.brand.primaryMuted, borderWidth: 1, borderColor: theme.colors.brand.primary,
+  },
+  csvBtnText: { color: theme.colors.brand.primary, fontSize: 12, fontWeight: "700" },
+  csvHint: { color: theme.colors.text.secondary, fontSize: 12, marginBottom: 6 },
+  csvExample: { color: theme.colors.text.tertiary, fontSize: 11, marginBottom: 12, fontFamily: "monospace", lineHeight: 16 },
   title: { color: theme.colors.text.primary, fontSize: 24, fontWeight: "800" },
   sub: { color: theme.colors.text.secondary, fontSize: 13, marginTop: 4 },
   card: {
