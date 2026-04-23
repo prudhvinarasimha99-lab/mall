@@ -77,6 +77,13 @@ export default function TabsLayout() {
         }}
       />
       <Tabs.Screen
+        name="integrations"
+        options={{
+          title: "Import",
+          tabBarIcon: ({ color, size }) => <Ionicons name="cloud-upload-outline" size={size ?? 22} color={color} />,
+        }}
+      />
+      <Tabs.Screen
         name="profile"
         options={{
           title: "Profile",

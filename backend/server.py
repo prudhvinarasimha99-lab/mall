@@ -972,6 +972,492 @@ async def root():
     return {"message": "Restaurant Management API", "status": "ok"}
 
 
+# =================== INTEGRATIONS (File Upload & AI Parsing) ===================
+import base64 as _b64
+import io as _io
+import csv as _csv
+
+TARGET_SCHEMAS = {
+    "sales": {
+        "fields": ["date", "total", "orders", "cash", "upi", "card", "tax"],
+        "required": ["date", "total"],
+    },
+    "expenses": {
+        "fields": ["date", "category", "amount", "note"],
+        "required": ["category", "amount"],
+    },
+    "inventory": {
+        "fields": ["name", "unit", "stock", "min_stock", "cost_per_unit"],
+        "required": ["name", "stock"],
+    },
+    "attendance": {
+        "fields": ["employee_name", "date", "status"],
+        "required": ["employee_name", "status"],
+    },
+}
+
+
+class ParseRequest(BaseModel):
+    filename: str
+    content_base64: str
+    mime_type: Optional[str] = None
+    category: str  # sales | expenses | inventory | attendance
+
+
+class ImportRequest(BaseModel):
+    upload_id: str
+    category: str
+    mapping: Dict[str, str]  # target_field -> source_column
+    rows: List[Dict[str, Any]]
+
+
+def _guess_kind(filename: str, mime: Optional[str]) -> str:
+    n = (filename or "").lower()
+    m = (mime or "").lower()
+    if n.endswith(".csv") or "csv" in m:
+        return "csv"
+    if n.endswith(".xlsx") or n.endswith(".xls") or "spreadsheet" in m or "excel" in m:
+        return "excel"
+    if n.endswith(".pdf") or "pdf" in m:
+        return "pdf"
+    if any(n.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".webp", ".heic")) or m.startswith("image/"):
+        return "image"
+    if n.endswith(".txt") or "text/plain" in m:
+        return "txt"
+    return "unknown"
+
+
+def _parse_csv_bytes(data: bytes) -> tuple[List[str], List[Dict[str, Any]]]:
+    text = data.decode("utf-8", errors="ignore")
+    reader = _csv.reader(_io.StringIO(text))
+    rows = list(reader)
+    if not rows:
+        return [], []
+    headers = [h.strip() for h in rows[0]]
+    body = []
+    for r in rows[1:]:
+        if not any(c.strip() for c in r):
+            continue
+        body.append({headers[i]: (r[i].strip() if i < len(r) else "") for i in range(len(headers))})
+    return headers, body
+
+
+def _parse_excel_bytes(data: bytes) -> tuple[List[str], List[Dict[str, Any]]]:
+    from openpyxl import load_workbook
+    wb = load_workbook(_io.BytesIO(data), data_only=True, read_only=True)
+    ws = wb.active
+    all_rows = list(ws.iter_rows(values_only=True))
+    if not all_rows:
+        return [], []
+    headers = [str(h).strip() if h is not None else f"col_{i}" for i, h in enumerate(all_rows[0])]
+    body = []
+    for r in all_rows[1:]:
+        if r is None or all(c is None or str(c).strip() == "" for c in r):
+            continue
+        body.append({headers[i]: ("" if c is None else str(c).strip()) for i, c in enumerate(r) if i < len(headers)})
+    return headers, body
+
+
+def _parse_pdf_bytes(data: bytes) -> tuple[List[str], List[Dict[str, Any]]]:
+    from pypdf import PdfReader
+    reader = PdfReader(_io.BytesIO(data))
+    text_lines: List[str] = []
+    for page in reader.pages[:20]:
+        t = page.extract_text() or ""
+        for line in t.splitlines():
+            line = line.strip()
+            if line:
+                text_lines.append(line)
+    # Heuristic: find a line with commas/tabs that looks like a header, then split
+    sep = None
+    header_idx = -1
+    for i, ln in enumerate(text_lines[:50]):
+        if ln.count(",") >= 2:
+            sep = ","
+            header_idx = i
+            break
+        if ln.count("\t") >= 2:
+            sep = "\t"
+            header_idx = i
+            break
+    if sep is None or header_idx == -1:
+        # Return raw text as single-column
+        return ["raw_line"], [{"raw_line": l} for l in text_lines]
+    headers = [h.strip() for h in text_lines[header_idx].split(sep)]
+    body = []
+    for ln in text_lines[header_idx + 1:]:
+        cells = [c.strip() for c in ln.split(sep)]
+        if len(cells) < len(headers):
+            continue
+        body.append({headers[i]: cells[i] for i in range(len(headers))})
+    return headers, body
+
+
+async def _parse_image_bytes(data: bytes, mime: str, filename: str) -> tuple[List[str], List[Dict[str, Any]]]:
+    """Use GPT-4o vision to OCR bill/invoice images and extract tabular data."""
+    import json as _json
+    try:
+        from emergentintegrations.llm.chat import LlmChat, UserMessage, ImageContent
+        image_b64 = _b64.b64encode(data).decode()
+        chat = LlmChat(
+            api_key=EMERGENT_LLM_KEY,
+            session_id=f"ocr_{uuid.uuid4().hex[:8]}",
+            system_message=(
+                "You are an OCR & data-extraction expert for restaurant documents "
+                "(bills, invoices, daily sales reports, attendance sheets). "
+                "Extract ANY tabular data you see and return STRICT JSON of the form: "
+                "{\"headers\": [\"col1\", ...], \"rows\": [{\"col1\": \"value\", ...}, ...]}. "
+                "Use clear column names in lowercase_snake_case like date, amount, item_name, qty, total. "
+                "If you see a single-row bill (not a table), still output one row with fields."
+            ),
+        ).with_model("openai", "gpt-4o")
+        msg = UserMessage(
+            text="Extract all tabular data from this document image.",
+            file_contents=[ImageContent(image_base64=image_b64)],
+        )
+        raw = await chat.send_message(msg)
+        text = raw if isinstance(raw, str) else str(raw)
+        s, e = text.find("{"), text.rfind("}")
+        if s == -1 or e == -1:
+            return ["raw_text"], [{"raw_text": text[:500]}]
+        parsed = _json.loads(text[s:e + 1])
+        headers = parsed.get("headers", []) or []
+        rows = parsed.get("rows", []) or []
+        # Normalize
+        body = []
+        for r in rows:
+            body.append({h: str(r.get(h, "")) for h in headers})
+        return headers, body
+    except Exception as ex:
+        logger.warning(f"OCR failed: {ex}")
+        return ["raw_text"], [{"raw_text": f"OCR error: {ex}"}]
+
+
+async def _ai_map_columns(headers: List[str], sample_rows: List[Dict[str, Any]], category: str) -> Dict[str, str]:
+    """Ask Claude to map source columns to target schema fields."""
+    import json as _json
+    schema = TARGET_SCHEMAS.get(category)
+    if not schema:
+        return {}
+    try:
+        chat = LlmChat(
+            api_key=EMERGENT_LLM_KEY,
+            session_id=f"map_{uuid.uuid4().hex[:8]}",
+            system_message=(
+                "You map source spreadsheet/CSV columns to target database fields. "
+                "Return strict JSON: {\"mapping\": {\"target_field\": \"source_column_or_empty_string\"}}. "
+                "Use empty string when no suitable source column exists. Do not invent columns."
+            ),
+        ).with_model("anthropic", "claude-sonnet-4-5-20250929")
+        prompt = {
+            "target_fields": schema["fields"],
+            "required_fields": schema["required"],
+            "source_headers": headers,
+            "sample_rows": sample_rows[:3],
+            "category": category,
+        }
+        raw = await chat.send_message(UserMessage(text=f"Map columns. Input: {prompt}. Return JSON only."))
+        text = raw if isinstance(raw, str) else str(raw)
+        s, e = text.find("{"), text.rfind("}")
+        if s == -1:
+            return {}
+        parsed = _json.loads(text[s:e + 1])
+        mapping = parsed.get("mapping", {})
+        # Keep only target fields that exist in schema
+        return {k: v for k, v in mapping.items() if k in schema["fields"] and isinstance(v, str)}
+    except Exception as ex:
+        logger.warning(f"AI mapping failed, falling back to heuristic: {ex}")
+        # Simple fallback: match by lowercase substring
+        mapping = {}
+        lower_headers = {h.lower().replace(" ", "_"): h for h in headers}
+        for f in schema["fields"]:
+            for key, orig in lower_headers.items():
+                if f == key or f in key or key in f:
+                    mapping[f] = orig
+                    break
+        return mapping
+
+
+@api_router.post("/integrations/parse")
+async def integrations_parse(req: ParseRequest, request: Request,
+                             session_token: Optional[str] = Cookie(default=None),
+                             authorization: Optional[str] = Header(default=None)):
+    user = await get_current_user(request, session_token, authorization)
+    if req.category not in TARGET_SCHEMAS:
+        raise HTTPException(status_code=400, detail=f"Unsupported category. Allowed: {list(TARGET_SCHEMAS.keys())}")
+
+    try:
+        data = _b64.b64decode(req.content_base64)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid base64 content")
+    if len(data) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="File too large (max 5 MB)")
+
+    kind = _guess_kind(req.filename, req.mime_type)
+    errors: List[str] = []
+
+    try:
+        if kind == "csv" or kind == "txt":
+            headers, rows = _parse_csv_bytes(data)
+        elif kind == "excel":
+            headers, rows = _parse_excel_bytes(data)
+        elif kind == "pdf":
+            headers, rows = _parse_pdf_bytes(data)
+        elif kind == "image":
+            headers, rows = await _parse_image_bytes(data, req.mime_type or "", req.filename)
+        else:
+            raise HTTPException(status_code=400, detail=f"Unsupported file type: {req.filename}")
+    except HTTPException:
+        raise
+    except Exception as ex:
+        raise HTTPException(status_code=400, detail=f"Failed to parse file: {ex}")
+
+    # Remove empty rows
+    rows = [r for r in rows if any(str(v).strip() for v in r.values())]
+
+    # AI mapping
+    mapping = await _ai_map_columns(headers, rows[:3], req.category)
+
+    # Check required fields
+    required = TARGET_SCHEMAS[req.category]["required"]
+    missing = [f for f in required if not mapping.get(f)]
+    if missing:
+        errors.append(f"Missing required mappings: {', '.join(missing)}")
+
+    # Dup detection within file (naive)
+    seen = set()
+    dup_count = 0
+    for r in rows:
+        key = tuple(sorted(r.items()))
+        if key in seen:
+            dup_count += 1
+        else:
+            seen.add(key)
+
+    # Create upload record (metadata only)
+    upload_id = f"up_{uuid.uuid4().hex[:10]}"
+    await db.uploads.insert_one({
+        "upload_id": upload_id,
+        "user_id": user.user_id,
+        "filename": req.filename,
+        "category": req.category,
+        "kind": kind,
+        "total_rows": len(rows),
+        "headers": headers,
+        "mapping": mapping,
+        "status": "parsed",
+        "errors": errors,
+        "dup_count": dup_count,
+        "imported_count": 0,
+        "created_at": datetime.now(timezone.utc),
+    })
+
+    return {
+        "upload_id": upload_id,
+        "filename": req.filename,
+        "kind": kind,
+        "category": req.category,
+        "headers": headers,
+        "preview_rows": rows[:10],
+        "rows": rows,
+        "total_rows": len(rows),
+        "ai_mapping": mapping,
+        "target_fields": TARGET_SCHEMAS[req.category]["fields"],
+        "required_fields": required,
+        "errors": errors,
+        "dup_count": dup_count,
+    }
+
+
+def _coerce_number(v: Any, default: float = 0.0) -> float:
+    if v is None:
+        return default
+    s = str(v).strip().replace(",", "").replace("₹", "").replace("$", "").replace("Rs.", "").replace("Rs", "")
+    try:
+        return float(s)
+    except Exception:
+        return default
+
+
+def _coerce_date(v: Any) -> str:
+    if v is None:
+        return datetime.now(timezone.utc).date().isoformat()
+    s = str(v).strip()
+    if not s:
+        return datetime.now(timezone.utc).date().isoformat()
+    # Try common formats
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%m/%d/%Y", "%d %b %Y", "%d %B %Y"):
+        try:
+            return datetime.strptime(s[:10], fmt).date().isoformat()
+        except Exception:
+            continue
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+@api_router.post("/integrations/import")
+async def integrations_import(req: ImportRequest, request: Request,
+                              session_token: Optional[str] = Cookie(default=None),
+                              authorization: Optional[str] = Header(default=None)):
+    user = await get_current_user(request, session_token, authorization)
+    if req.category not in TARGET_SCHEMAS:
+        raise HTTPException(status_code=400, detail="Unsupported category")
+
+    first = await db.branches.find_one({"user_id": user.user_id}, {"_id": 0})
+    if not first:
+        raise HTTPException(status_code=400, detail="No branch available")
+    branch_id = first["branch_id"]
+
+    def pick(row: Dict[str, Any], target: str) -> Any:
+        col = req.mapping.get(target)
+        if not col:
+            return None
+        return row.get(col)
+
+    inserted = 0
+    failed = 0
+
+    if req.category == "sales":
+        docs = []
+        for r in req.rows:
+            try:
+                total = _coerce_number(pick(r, "total"))
+                if total <= 0:
+                    failed += 1
+                    continue
+                docs.append({
+                    "sale_id": f"s_{uuid.uuid4().hex[:10]}",
+                    "user_id": user.user_id,
+                    "branch_id": branch_id,
+                    "date": _coerce_date(pick(r, "date")),
+                    "total": total,
+                    "orders": int(_coerce_number(pick(r, "orders"), 1)),
+                    "cash": _coerce_number(pick(r, "cash"), total * 0.2),
+                    "upi": _coerce_number(pick(r, "upi"), total * 0.5),
+                    "card": _coerce_number(pick(r, "card"), total * 0.3),
+                    "tax": _coerce_number(pick(r, "tax"), total * 0.05),
+                })
+            except Exception:
+                failed += 1
+        if docs:
+            await db.sales.insert_many(docs)
+            inserted = len(docs)
+
+    elif req.category == "expenses":
+        docs = []
+        for r in req.rows:
+            try:
+                amount = _coerce_number(pick(r, "amount"))
+                cat = str(pick(r, "category") or "Misc").strip() or "Misc"
+                if amount <= 0:
+                    failed += 1
+                    continue
+                docs.append({
+                    "expense_id": f"ex_{uuid.uuid4().hex[:8]}",
+                    "user_id": user.user_id,
+                    "branch_id": branch_id,
+                    "category": cat,
+                    "amount": amount,
+                    "note": str(pick(r, "note") or ""),
+                    "date": _coerce_date(pick(r, "date")),
+                })
+            except Exception:
+                failed += 1
+        if docs:
+            await db.expenses.insert_many(docs)
+            inserted = len(docs)
+
+    elif req.category == "inventory":
+        docs = []
+        for r in req.rows:
+            try:
+                name = str(pick(r, "name") or "").strip()
+                stock = _coerce_number(pick(r, "stock"))
+                if not name:
+                    failed += 1
+                    continue
+                docs.append({
+                    "item_id": f"inv_{uuid.uuid4().hex[:8]}",
+                    "user_id": user.user_id,
+                    "branch_id": branch_id,
+                    "name": name,
+                    "unit": str(pick(r, "unit") or "kg"),
+                    "stock": stock,
+                    "min_stock": _coerce_number(pick(r, "min_stock"), 5),
+                    "cost_per_unit": _coerce_number(pick(r, "cost_per_unit")),
+                    "updated_at": datetime.now(timezone.utc),
+                })
+            except Exception:
+                failed += 1
+        if docs:
+            await db.inventory.insert_many(docs)
+            inserted = len(docs)
+
+    elif req.category == "attendance":
+        att_docs = []
+        for r in req.rows:
+            try:
+                name = str(pick(r, "employee_name") or "").strip()
+                status = str(pick(r, "status") or "").strip().lower()
+                if status not in ("present", "absent", "leave", "half"):
+                    # Common synonyms
+                    status_map = {"p": "present", "a": "absent", "l": "leave", "h": "half", "y": "present", "n": "absent"}
+                    status = status_map.get(status, "present")
+                if not name:
+                    failed += 1
+                    continue
+                # Match employee by name (case-insensitive)
+                emp = await db.employees.find_one(
+                    {"user_id": user.user_id, "name": {"$regex": f"^{name}$", "$options": "i"}},
+                    {"_id": 0},
+                )
+                if not emp:
+                    failed += 1
+                    continue
+                date_str = _coerce_date(pick(r, "date"))
+                await db.attendance.update_one(
+                    {"user_id": user.user_id, "employee_id": emp["employee_id"], "date": date_str},
+                    {"$set": {
+                        "user_id": user.user_id, "employee_id": emp["employee_id"],
+                        "branch_id": emp["branch_id"], "date": date_str, "status": status,
+                    }},
+                    upsert=True,
+                )
+                att_docs.append(True)
+            except Exception:
+                failed += 1
+        inserted = len(att_docs)
+
+    # Update upload record
+    await db.uploads.update_one(
+        {"upload_id": req.upload_id, "user_id": user.user_id},
+        {"$set": {
+            "status": "imported" if inserted > 0 else "failed",
+            "imported_count": inserted,
+            "failed_count": failed,
+            "imported_at": datetime.now(timezone.utc),
+        }},
+    )
+
+    return {"ok": True, "inserted": inserted, "failed": failed, "upload_id": req.upload_id}
+
+
+@api_router.get("/integrations/history")
+async def integrations_history(request: Request,
+                               session_token: Optional[str] = Cookie(default=None),
+                               authorization: Optional[str] = Header(default=None)):
+    user = await get_current_user(request, session_token, authorization)
+    items = await db.uploads.find(
+        {"user_id": user.user_id},
+        {"_id": 0, "headers": 0, "mapping": 0}
+    ).sort("created_at", -1).to_list(50)
+    # Convert datetime to iso string
+    for it in items:
+        for key in ("created_at", "imported_at"):
+            if key in it and hasattr(it[key], "isoformat"):
+                it[key] = it[key].isoformat()
+    return {"items": items}
+
+
 app.include_router(api_router)
 
 app.add_middleware(
